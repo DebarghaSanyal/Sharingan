@@ -1,9 +1,8 @@
 """
 Itachi-style crow vanish for live video calls (Google Meet, Zoom, Teams...).
 
-Press SPACE in the preview window to make your body break apart into crows
-that fly away, leaving the empty room behind. Press SPACE again to bring
-yourself back (crows converge and re-form you).
+Press LEFT ALT to make your body break apart into crows that fly away,
+leaving the empty room behind. Press LEFT ALT again to bring yourself back.
 
 Pipeline:
     webcam -> MediaPipe (person mask) -> effect -> virtual camera
@@ -18,14 +17,17 @@ Setup:
 Run:
     python crow_vanish_itachi.py
 
-Hotkeys (preview window):  SPACE = toggle vanish / reappear
-                            q = quit   b = re-capture empty background (5 s countdown)
+Hotkeys: INSERT = toggle timestamp-synchronized replay of the latest 15 seconds
+         LEFT ALT = toggle vanish / reappear
+                         q = quit   b = re-capture empty background (5 s countdown)
 """
 import argparse
 import math
 import random
 import sys
 import time
+from bisect import bisect_left
+from collections import deque
 
 from pathlib import Path
 from PIL import Image, ImageSequence
@@ -44,6 +46,42 @@ MAX_CROWS = 120             # fewer, larger birds for clearer silhouettes
 BURST_CROWS_PER_FRAME = 4   # controls how quickly the flock builds up
 CONVERGE_CROWS = 75         # fewer birds reconstruct the body
 CROW_COLOR = np.array([22, 18, 18], np.float32)  # BGR, near-black
+ROLLING_BUFFER_SEC = 15
+LOOP_MIN_SEC = 2
+
+
+def trim_recent_frames(recent_frames, capture_time):
+    """Keep only frames captured during the rolling time window."""
+    cutoff = capture_time - ROLLING_BUFFER_SEC
+    while recent_frames and recent_frames[0][0] < cutoff:
+        recent_frames.popleft()
+
+
+def sample_pingpong_clip(loop_clip, loop_times, elapsed):
+    """Sample a timestamped clip at 1x elapsed time, then play it in reverse."""
+    if not loop_clip:
+        return None
+
+    start = loop_times[0]
+    duration = loop_times[-1] - start
+    if duration <= 0:
+        return loop_clip[0][1].copy()
+
+    period = 2.0 * duration
+    phase = elapsed % period
+    target = start + (phase if phase <= duration else period - phase)
+
+    right = bisect_left(loop_times, target)
+    if right <= 0:
+        return loop_clip[0][1].copy()
+    if right >= len(loop_times):
+        return loop_clip[-1][1].copy()
+
+    left = right - 1
+    left_distance = abs(loop_times[left] - target)
+    right_distance = abs(loop_times[right] - target)
+    index = left if left_distance <= right_distance else right
+    return loop_clip[index][1].copy()
 
 
 # ------------------------------------------------------------- crow sprites
@@ -331,21 +369,20 @@ class CrowVanish:
 def is_open_palm(hand_landmarks):
     lm = hand_landmarks.landmark
 
-    # Four fingers must be extended
     fingers_extended = (
-        lm[8].y < lm[6].y and    # Index
-        lm[12].y < lm[10].y and  # Middle
-        lm[16].y < lm[14].y and  # Ring
-        lm[20].y < lm[18].y      # Pinky
+        lm[8].y < lm[6].y and
+        lm[12].y < lm[10].y and
+        lm[16].y < lm[14].y and
+        lm[20].y < lm[18].y
     )
 
-    # Thumb must be spread away from the index finger
     thumb_spread = math.hypot(
         lm[4].x - lm[5].x,
         lm[4].y - lm[5].y
     ) > 0.12
 
     return fingers_extended and thumb_spread
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -367,15 +404,20 @@ def main():
 
     seg = mp.solutions.selfie_segmentation.SelfieSegmentation(model_selection=1)
     hands = mp.solutions.hands.Hands(
-    max_num_hands=1,
-    min_detection_confidence=0.7,
-    min_tracking_confidence=0.6
-)
-
+        max_num_hands=1,
+        min_detection_confidence=0.7,
+        min_tracking_confidence=0.6
+    )
     palm_was_open = False
 
     audio = CrowAudio(enabled=not args.mute)
     fx = CrowVanish(audio=audio)
+    recent_frames = deque()
+    loop_clip = []
+    loop_times = []
+    loop_started_at = None
+    loop_video_active = False
+    insert_was_pressed = False
     plate = None
     perf = time.perf_counter
     capture_at = perf() + 6.0          # step out of frame so we can grab the empty room
@@ -396,21 +438,20 @@ def main():
             dt = max(now - last_t, 1e-3)
             last_t = now
             i += 1
+            recent_frames.append((now, frame.copy()))
+            trim_recent_frames(recent_frames, now)
 
             rgb = cv2.cvtColor(cv2.resize(frame, (PW, PH)), cv2.COLOR_BGR2RGB)
             rgb.flags.writeable = False
 
             hand_results = hands.process(rgb)
-
             palm_open = False
-
             if hand_results.multi_hand_landmarks:
                 palm_open = is_open_palm(hand_results.multi_hand_landmarks[0])
 
             if palm_open and not palm_was_open:
                 if plate is not None and fx.state in ("visible", "gone"):
                     fx.toggle(now, mask)
-
             palm_was_open = palm_open
 
             # person mask (every 4th frame while idle, every frame during the effect)
@@ -428,7 +469,39 @@ def main():
             elif plate is not None and fx.state in ("visible", "gone") and i % 5 == 0:
                 cv2.accumulateWeighted(frame, plate, 0.05, (mask < 0.02).astype(np.uint8) * 255)
 
-            out = fx.render(frame, plate, mask, now, dt)
+            insert_pressed = keyboard.is_pressed("insert")
+            if insert_pressed and not insert_was_pressed:
+                if not loop_video_active:
+                    if len(recent_frames) >= 2:
+                        loop_clip = [(ts, f.copy()) for ts, f in recent_frames]
+                        loop_times = [ts for ts, _ in loop_clip]
+                        captured_duration = loop_times[-1] - loop_times[0]
+                    else:
+                        captured_duration = 0
+
+                    if captured_duration >= LOOP_MIN_SEC:
+                        loop_started_at = perf()
+                        loop_video_active = True
+                    else:
+                        print("Insert mode needs at least 2 seconds of camera footage.")
+                else:
+                    loop_video_active = False
+                    loop_clip = []
+                    loop_times = []
+                    loop_started_at = None
+            insert_was_pressed = insert_pressed
+
+            alt_pressed = keyboard.is_pressed("left alt")
+            if alt_pressed and not alt_was_pressed:
+                if plate is not None and fx.state in ("visible", "gone"):
+                    fx.toggle(now, mask)
+            alt_was_pressed = alt_pressed
+
+            if loop_video_active and len(loop_clip) >= 2:
+                elapsed = max(0.0, perf() - loop_started_at)
+                out = sample_pingpong_clip(loop_clip, loop_times, elapsed)
+            else:
+                out = fx.render(frame, plate, mask, now, dt)
             cam.send(out)
             cam.sleep_until_next_frame()
 
@@ -444,14 +517,6 @@ def main():
                             cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
                 cv2.imshow("crow_vanish preview", view)
 
-                alt_pressed = keyboard.is_pressed("left alt")
-
-                if alt_pressed and not alt_was_pressed:
-                    if plate is not None and fx.state in ("visible", "gone"):
-                        fx.toggle(now, mask)
-
-                alt_was_pressed = alt_pressed
-
                 k = cv2.waitKey(1) & 0xFF
 
                 if k == ord("q"):
@@ -459,10 +524,6 @@ def main():
 
                 if k == ord("b"):
                     capture_at = perf() + 5.0
-                if (k == ord(" ") and plate is not None
-                        and fx.state in ("visible", "gone")):
-                    fx.toggle(now, mask)
-
     hands.close()
     cap.release()
     cv2.destroyAllWindows()
